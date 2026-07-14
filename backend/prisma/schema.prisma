@@ -1,0 +1,407 @@
+// Library Management System — data model
+// Traceable to BRD §6 (data fields), §11 (business rules), §14 (auditability).
+// See docs/ASSUMPTIONS.md for modelling decisions (esp. A1 title-level copies, A2 User/Member split).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────── Enums ──────────────────────────────────────
+
+enum Role {
+  ADMIN
+  LIBRARIAN
+  MEMBER
+}
+
+enum MemberStatus {
+  ACTIVE
+  SUSPENDED
+  EXPIRED
+}
+
+enum MembershipTypeName {
+  STUDENT
+  FACULTY
+  PUBLIC
+  PREMIUM
+}
+
+enum BookStatus {
+  ACTIVE
+  ARCHIVED
+  LOST
+  DAMAGED
+  PENDING_APPROVAL
+  REJECTED
+}
+
+enum IssueStatus {
+  PENDING_APPROVAL
+  ISSUED
+  RETURNED
+  REJECTED
+}
+
+enum ReturnCondition {
+  GOOD
+  DAMAGED
+  LOST
+}
+
+enum FineStatus {
+  NONE
+  PENDING
+  PAID
+  WAIVED
+}
+
+enum PaymentMode {
+  CASH
+  RECEIPT
+}
+
+enum ReservationStatus {
+  ACTIVE // waiting in queue
+  AVAILABLE // copy held for this member, awaiting pickup
+  FULFILLED // converted to an issue
+  CANCELLED
+  EXPIRED
+}
+
+enum RequestStatus {
+  SUBMITTED
+  UNDER_REVIEW
+  ADMIN_REVIEW // high-value escalation (BR-15, §9.9)
+  APPROVED
+  REJECTED
+  PROCURED
+  CANCELLED
+}
+
+enum RequestPriority {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum NotificationChannel {
+  EMAIL
+  SMS
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+// ─────────────────────────────── Auth / Users ───────────────────────────────
+
+model User {
+  id           Int       @id @default(autoincrement())
+  email        String    @unique
+  passwordHash String
+  fullName     String
+  role         Role
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  member Member? // 1:1 for MEMBER role
+
+  refreshTokens RefreshToken[]
+  auditLogs     AuditLog[]
+
+  @@index([role])
+}
+
+model RefreshToken {
+  id        Int       @id @default(autoincrement())
+  token     String    @unique
+  userId    Int
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+}
+
+// ─────────────────────────────── Members (BRD §6.2) ─────────────────────────
+
+model MembershipType {
+  id             Int                @id @default(autoincrement())
+  name           MembershipTypeName @unique
+  borrowLimit    Int // BR-01
+  loanPeriodDays Int // BR-02
+  maxRenewals    Int // BR-03
+  fineThreshold  Float // BR-05
+  members        Member[]
+}
+
+model Member {
+  id               Int            @id @default(autoincrement())
+  code             String         @unique // MEM-00001
+  userId           Int            @unique
+  user             User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fullName         String
+  email            String         @unique
+  phone            String
+  address          String
+  membershipTypeId Int
+  membershipType   MembershipType @relation(fields: [membershipTypeId], references: [id])
+  startDate        DateTime
+  endDate          DateTime
+  status           MemberStatus   @default(ACTIVE)
+  suspendedReason  String?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  issues       IssueTransaction[]
+  reservations Reservation[]
+  requests     BookRequest[]
+  votes        BookRequestVote[]
+
+  @@index([status])
+  @@index([membershipTypeId])
+}
+
+// ─────────────────────────────── Books (BRD §6.1) ───────────────────────────
+
+model Book {
+  id              Int        @id @default(autoincrement())
+  code            String     @unique // BK-00001
+  isbn            String
+  title           String
+  authors         String // comma-separated (A4)
+  publisher       String
+  publicationYear Int
+  edition         String?
+  category        String
+  language        String
+  numberOfCopies  Int
+  availableCopies Int
+  shelfLocation   String
+  acquisitionDate DateTime
+  price           Float?
+  status          BookStatus @default(ACTIVE)
+  coverImage      String?
+  description     String?
+
+  // approval flow (§7.5 step 9 / A3)
+  approvalRequired Boolean @default(false)
+
+  // archive fields (BRD §10)
+  archiveDate   DateTime?
+  archiveReason String?
+  archiveNotes  String?
+  archivedBy    String? // user code or "SYSTEM"
+
+  // audit convenience
+  addedById Int?
+  addedOn   DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  issues       IssueTransaction[]
+  reservations Reservation[]
+
+  @@index([isbn])
+  @@index([title])
+  @@index([category])
+  @@index([status])
+  @@index([acquisitionDate])
+  @@index([language])
+}
+
+// ─────────────────────────────── Transactions (BRD §8) ──────────────────────
+
+model IssueTransaction {
+  id       Int         @id @default(autoincrement())
+  code     String      @unique // TXN-00001
+  memberId Int
+  member   Member      @relation(fields: [memberId], references: [id])
+  bookId   Int
+  book     Book        @relation(fields: [bookId], references: [id])
+  status   IssueStatus @default(PENDING_APPROVAL)
+
+  issueDate    DateTime?
+  dueDate      DateTime?
+  returnDate   DateTime?
+  issuedById   Int?
+  renewalCount Int       @default(0)
+
+  // reject sub-flow (§8.7)
+  rejectionReason   String?
+  rejectionComments String?
+  rejectedById      Int?
+  rejectedOn        DateTime?
+
+  // return / fines (§8.9, BR-04/06)
+  returnCondition ReturnCondition?
+  fineAmount      Float            @default(0)
+  damageCharge    Float            @default(0)
+  lostCharge      Float            @default(0)
+  fineStatus      FineStatus       @default(NONE)
+  paymentMode     PaymentMode?
+  receiptNumber   String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  payments Payment[]
+
+  @@index([memberId])
+  @@index([bookId])
+  @@index([status])
+  @@index([dueDate])
+}
+
+model Payment {
+  id            Int              @id @default(autoincrement())
+  transactionId Int
+  transaction   IssueTransaction @relation(fields: [transactionId], references: [id])
+  amount        Float
+  mode          PaymentMode
+  receiptNumber String?
+  collectedById Int?
+  createdAt     DateTime         @default(now())
+
+  @@index([transactionId])
+  @@index([createdAt])
+}
+
+// ─────────────────────────────── Reservations ───────────────────────────────
+
+model Reservation {
+  id            Int               @id @default(autoincrement())
+  code          String            @unique // RSV-00001
+  memberId      Int
+  member        Member            @relation(fields: [memberId], references: [id])
+  bookId        Int
+  book          Book              @relation(fields: [bookId], references: [id])
+  status        ReservationStatus @default(ACTIVE)
+  queuePosition Int
+  reservedAt    DateTime          @default(now())
+  availableAt   DateTime? // when a copy was earmarked
+  expiresAt     DateTime? // hold expiry
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  @@index([bookId, status])
+  @@index([memberId])
+}
+
+// ─────────────────────────────── Book Requests (BRD §9) ─────────────────────
+
+model BookRequest {
+  id               Int             @id @default(autoincrement())
+  code             String          @unique // REQ-00001
+  memberId         Int
+  member           Member          @relation(fields: [memberId], references: [id])
+  title            String
+  authors          String
+  isbn             String?
+  publisherEdition String?
+  category         String
+  reason           String
+  priority         RequestPriority @default(MEDIUM)
+  status           RequestStatus   @default(SUBMITTED)
+
+  estimatedCost    Float?
+  reviewerComments String?
+  reviewedById     Int?
+  reviewedAt       DateTime?
+
+  rejectionReason   String?
+  rejectionComments String?
+  rejectedById      Int?
+  rejectedOn        DateTime?
+
+  approvedById Int?
+  approvedOn   DateTime?
+
+  procuredBookId Int?
+
+  requestDate DateTime @default(now())
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  votes BookRequestVote[]
+
+  @@index([status])
+  @@index([category])
+  @@index([memberId])
+}
+
+model BookRequestVote {
+  id        Int         @id @default(autoincrement())
+  requestId Int
+  request   BookRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  memberId  Int
+  member    Member      @relation(fields: [memberId], references: [id])
+  createdAt DateTime    @default(now())
+
+  @@unique([requestId, memberId])
+  @@index([requestId])
+}
+
+// ─────────────────────────────── Cross-cutting ──────────────────────────────
+
+model Notification {
+  id          Int                 @id @default(autoincrement())
+  channel     NotificationChannel
+  type        String // e.g. ISSUE_CONFIRMED, ISSUE_REJECTED
+  recipient   String // email or phone
+  memberId    Int?
+  subject     String
+  body        String
+  status      NotificationStatus  @default(PENDING)
+  error       String?
+  relatedType String?
+  relatedId   String?
+  createdAt   DateTime            @default(now())
+  sentAt      DateTime?
+
+  @@index([memberId])
+  @@index([type])
+  @@index([createdAt])
+}
+
+model AuditLog {
+  id         Int      @id @default(autoincrement())
+  userId     Int?
+  user       User?    @relation(fields: [userId], references: [id])
+  actorLabel String // "SYSTEM" for jobs, otherwise user code/email
+  action     String // ISSUE_APPROVE, BOOK_ARCHIVE, REQUEST_REJECT ...
+  entityType String
+  entityId   String
+  oldValues  Json?
+  newValues  Json?
+  ipAddress  String?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([action])
+  @@index([createdAt])
+}
+
+model SystemConfig {
+  key         String   @id
+  value       String
+  valueType   String // number | string | boolean
+  description String?
+  updatedAt   DateTime @updatedAt
+}
+
+// counter for human-readable codes (BK-00001 ...), one row per prefix
+model Counter {
+  prefix String @id
+  value  Int    @default(0)
+}
